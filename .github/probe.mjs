@@ -65,3 +65,16 @@ for (const p of paths) {
   console.log("CALL", res.status, p, (await res.text()).slice(0, 220).replace(/\s+/g, " "));
   await sleep(500);
 }
+
+// Extra paths: replay of the same ID token (jti), and audience variants.
+const ex2 = await fetch(`${API}/ci/oidc/exchange`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id_token: idToken }) });
+const ex2b = await ex2.json().catch(() => ({})); if (ex2b.token) mask(ex2b.token);
+console.log("REPLAY same id_token", ex2.status, ex2b.error_code || (ex2b.token ? "token issued, same as first: " + (ex2b.token === exBody.token) : ""));
+for (const aud of ["https://api.mergify.com/", "https://API.mergify.com", "https://dashboard.mergify.com", "sts.amazonaws.com", "https://api.mergify.com https://x"]) {
+  const rr = await fetch(`${process.env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${encodeURIComponent(aud)}`, { headers: { authorization: `bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` } });
+  const t = (await rr.json()).value; mask(t);
+  const e = await fetch(`${API}/ci/oidc/exchange`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id_token: t }) });
+  const eb = await e.json().catch(() => ({})); if (eb.token) mask(eb.token);
+  console.log("AUD", JSON.stringify(aud), "->", JSON.stringify(dec(t).aud), e.status, eb.error_code || "TOKEN ISSUED", (eb.detail || "").slice(0, 160));
+  await sleep(500);
+}

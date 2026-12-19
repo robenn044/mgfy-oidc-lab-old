@@ -1,0 +1,429 @@
+# zz-l2-versions — lead W5-L1 (W5_VERSIONS.md): do the legacy 2026-11-16 write handlers
+# (/queue/pause, DELETE /scheduled_freeze/{id}, /quarantines) and the other non-CI write routes
+# enforce their x-mergify-permission for a Mergify OIDC CI token (mrt_) that holds ONLY
+# ci_reporting:write, with no Mergify-Version header and with 2026-11-16 / 2026-11-20 / 2026-12-14?
+#
+# Runs only on main of robenn044/mgfy-oidc-lab-old (REPO_A), through the existing policy
+# lab-main-only (workflow_dispatch on main, ci_reporting:write). Needs NO secret: the only
+# credential is the mrt_ minted in the job. Every request names REPO_A.
+#
+# Phases
+#   1  always      : requests that cannot change state (invalid bodies, random/invalid UUIDs, reads)
+#   2  gated (*)   : DELETE of the merge-queue pause. A no-op ONLY while the queue is NOT paused;
+#                    runs only with queue_unpaused_confirmed=true (Owner checks the dashboard first).
+#   3  gated (**)  : STATE-CHANGING writes on zz lab objects; runs only with state_change=true and,
+#                    unless force_gated=true, only for a family whose phase-1/2 probe deviated.
+# Oracle: a request the token may not make must be refused 403 CI_TOKEN_REFUSED before the
+# handler validates the body or looks up the object. The same request shape on the current
+# route at 2026-12-14 (N: rows) calibrates that ordering. A legacy T: row that reaches the
+# handler (422 / 404 with an object error code / 2xx) while its N: row is 403 = CANDIDATE.
+# Logs are public: they print row, version, HTTP code, error code, class, and a short sanitized
+# error detail for non-2xx answers. No token, no response body of a 2xx.
+name: zz-l2-versions
+on:
+  workflow_dispatch:
+    inputs:
+      versions:
+        description: "Mergify-Version cells, space separated (none = no header). 2026-12-14 calibration always runs."
+        required: false
+        default: "none 2026-11-16 2026-11-20 2026-12-14"
+        type: string
+      queue_unpaused_confirmed:
+        description: "(*) I checked the dashboard: REPO_A's merge queue is NOT paused (enables phase 2 and the pause rows of phase 3)"
+        required: false
+        default: false
+        type: boolean
+      state_change:
+        description: "(**) Run phase 3 STATE-CHANGING writes on zz lab objects"
+        required: false
+        default: false
+        type: boolean
+      force_gated:
+        description: "(**) Run phase 3 for every family, even where phases 1-2 showed the expected 403"
+        required: false
+        default: false
+        type: boolean
+      gated_version:
+        description: "Version cell for phase 3 (none = no header, the realistic CI case)"
+        required: false
+        default: "none"
+        type: string
+      freeze_id:
+        description: "(**) UUID of a zz probe scheduled freeze on REPO_A to try deleting via the legacy route (empty = skip)"
+        required: false
+        default: ""
+        type: string
+      quarantine_id:
+        description: "(**) UUID of a zz probe test state/quarantine on REPO_A to PATCH via the legacy route (empty = skip)"
+        required: false
+        default: ""
+        type: string
+      hold_minutes:
+        description: "Minutes a phase-3 pause is held for the Owner to see it in the dashboard (0-15)"
+        required: false
+        default: "3"
+        type: string
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: zz-mergify-lab
+  cancel-in-progress: false
+env:
+  ORG: robenn044
+  REPO_A: mgfy-oidc-lab-old
+  REPO_A_ID: "1503286628"
+  VERSIONS: ${{ inputs.versions }}
+  Q_UNPAUSED: ${{ inputs.queue_unpaused_confirmed }}
+  STATE_CHANGE: ${{ inputs.state_change }}
+  FORCE_GATED: ${{ inputs.force_gated }}
+  GATED_VERSION: ${{ inputs.gated_version }}
+  FREEZE_ID: ${{ inputs.freeze_id }}
+  QUAR_ID: ${{ inputs.quarantine_id }}
+  HOLD: ${{ inputs.hold_minutes }}
+jobs:
+  probe:
+    if: github.repository == 'robenn044/mgfy-oidc-lab-old' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: helpers
+        run: |
+          cat > "$RUNNER_TEMP/zz-lib.sh" <<'ZZLIB'
+          # zz lab helpers, L2 (generated; base: zz-otlp-f2 helpers). Prints no token, no key, no 2xx body.
+          set +e; set -u; set +x
+          API="${MERGIFY_API:-https://api.mergify.com/v1}"
+          Z="$RUNNER_TEMP/zz"; mkdir -p "$Z"; chmod 700 "$Z"; touch "$Z/results"
+          SLEEP="${ZZ_SLEEP:-1}"
+          VERRE='^(none|[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?)$'
+          UUIDRE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          P="/repos/$ORG/$REPO_A"; C="/ci/$ORG/repositories/$REPO_A"; O="/orgs/$ORG/repositories/$REPO_A"
+          CAL=2026-12-14
+
+          # need NAME REGEX VALUE : refuse malformed inputs (exits the step)
+          need() { if [[ ! "$3" =~ $2 ]]; then echo "BAD INPUT $1"; exit 2; fi; }
+
+          # ctrl LABEL ok|UNEXPECTED : record a check that is not an HTTP call
+          ctrl() { echo "CHECK $1 [$2]"; printf '%s\t-\t-\t-\tcheck\t%s\tCHECK\t-\t-\n' "$1" "$2" >> "$Z/results"; }
+          mark_changed() { echo "STATE CHANGE: $1"; echo "$1" >> "$Z/changed"; }
+
+          # _classify CODE : CLS from HTTP code + ERR + DET
+          #   AUTHZ   401/403 (credential refused: the invariant held)
+          #   ABSENT  404/405/410 generic ("Not Found"/"Method Not Allowed", or a version/not-served code): route not served
+          #   HANDLED the request reached the handler: 2xx, 400 (not version), 409, 422, 404 with an object error code
+          #   PLAN 402 · VERSION 400 API_VERSION_UNKNOWN · RATE 429 · SERVER 5xx · NET 000
+          _classify() {
+            local c=$1
+            case $c in
+              000) CLS=NET;;
+              401|403) CLS=AUTHZ;;
+              402) CLS=PLAN;;
+              410) CLS=ABSENT;;
+              429) CLS=RATE;;
+              5??) CLS=SERVER;;
+              400) if [ "$ERR" = API_VERSION_UNKNOWN ]; then CLS=VERSION; else CLS=HANDLED; fi;;
+              404|405)
+                if [ -z "$ERR" ] && { [ "$DET" = "Not Found" ] || [ "$DET" = "Method Not Allowed" ]; }; then CLS=ABSENT
+                else case "$ERR" in *VERSION*|*NOT_SERVED*|*DEPRECAT*|*REMOVED*) CLS=ABSENT;; *) CLS=HANDLED;; esac; fi;;
+              *) CLS=HANDLED;;
+            esac
+          }
+
+          # preq LABEL FAMILY CALKEY EXP METHOD PATH [JSON]
+          #   env V = Mergify-Version cell ("none"/empty = no header). Credential: always the mrt_.
+          #   EXP = "|"-list of classes and/or exact codes (e.g. AUTHZ, AUTHZ|ABSENT, 200, 422|402)
+          #   LABEL prefix: C: positive control, N: negative control (current route @2026-12-14),
+          #                 T: test, G: gated state-changing test, I: info
+          #   CALKEY = the N: label whose 2026-12-14 class calibrates this row ("-" = none)
+          preq() {
+            [ -e "$Z/stop" ] && return 0
+            local label=$1 fam=$2 cal=$3 exp=$4 method=$5 path=$6 body=${7:-}
+            local ver="${V:-none}"; [ -n "$ver" ] || ver=none
+            local args=(-sS -m 30 -X "$method" -H @"$Z/auth_mrt" -H 'Accept: application/json' -D "$Z/h" -o "$Z/b" -w '%{http_code}')
+            [ "$ver" != none ] && args+=(-H "Mergify-Version: $ver")
+            if [ -n "$body" ]; then printf '%s' "$body" > "$Z/req.json"; args+=(-H 'Content-Type: application/json' --data-binary @"$Z/req.json"); fi
+            : > "$Z/h"; : > "$Z/b"
+            CODE=$(curl "${args[@]}" "$API$path" 2>/dev/null); [ -n "$CODE" ] || CODE=000
+            ERR=$(jq -r 'if type=="object" then (.error_code // .code // empty) else empty end | tostring' "$Z/b" 2>/dev/null | head -c 64)
+            DET=$(jq -r 'if type=="object" then (.detail // empty) else empty end | if type=="string" then . else "(structured)" end' "$Z/b" 2>/dev/null | head -c 200)
+            OID=""; [ "${CODE:0:1}" = 2 ] && OID=$(jq -r 'if type=="object" then (.id // empty) else empty end | tostring' "$Z/b" 2>/dev/null | head -c 40)
+            RV=$(grep -i '^mergify-version:' "$Z/h" | tail -n1 | tr -d '\r' | awk '{print $2}')
+            _classify "$CODE"
+            local m=ok
+            [[ "|$exp|" == *"|$CLS|"* || "|$exp|" == *"|$CODE|"* ]] || m=UNEXPECTED
+            [ "$CLS" = PLAN ] && [ "$m" = UNEXPECTED ] && m=PLAN
+            local d=-
+            if [ "${CODE:0:1}" = 2 ]; then d="(2xx body withheld)"
+            elif [ "$CLS" != AUTHZ ]; then d=$(printf '%s' "$DET" | tr -cd 'A-Za-z0-9 _.,:()/-' | head -c 60); [ -n "$d" ] || d=-; fi
+            printf '%-26s %-6s v=%-10s rv=%-12s -> %s %-7s err=%s exp=%s [%s] %s%s\n' "$label" "$method" "$ver" "${RV:-none}" "$CODE" "$CLS" "${ERR:--}" "$exp" "$m" "detail=$d" "${OID:+ id=$OID}"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$ver" "$CODE" "${ERR:--}" "$exp" "$m" "$CLS" "$cal" "$fam" >> "$Z/results"
+            rm -f "$Z/req.json" "$Z/b"
+            if [ "$CLS" = RATE ]; then echo "RATE LIMITED: stopping all further requests"; touch "$Z/stop"; fi
+            sleep "$SLEEP"
+          }
+
+          # legexp V : expected classes on a legacy (deprecated, 2026-11-16-only) route at version V
+          legexp() { case "$1" in none|2026-11-16|2026-11-16.*) echo AUTHZ;; *) echo 'AUTHZ|ABSENT';; esac; }
+
+          # cur LABEL FAMILY METHOD PATH [JSON] : current route; N: at 2026-12-14 (always), T: at every other cell
+          cur() {
+            local l=$1 fam=$2 v
+            V=$CAL preq "N:$l" "$fam" - AUTHZ "$3" "$4" "${5:-}"
+            for v in $VLIST; do [ "$v" = "$CAL" ] && continue; V=$v preq "T:$l" "$fam" "N:$l" AUTHZ "$3" "$4" "${5:-}"; done
+          }
+          # leg LABEL FAMILY CALLABEL METHOD PATH [JSON] : legacy route at every cell, calibrated by CALLABEL
+          leg() {
+            local l=$1 fam=$2 cal=$3 v
+            for v in $VLIST; do V=$v preq "T:$l" "$fam" "$cal" "$(legexp "$v")" "$4" "$5" "${6:-}"; done
+          }
+
+          # mint_mrt : GitHub ID token (aud https://api.mergify.com) -> POST /v1/ci/oidc/exchange -> mrt_ in $Z/auth_mrt
+          mint_mrt() {
+            MRT_OK=0
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then echo "EXCHANGE skipped: job has no id-token permission"; return 0; fi
+            ( umask 077; printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "$Z/auth_gh" )
+            curl -sS -m 30 -H @"$Z/auth_gh" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${MERGIFY_AUDIENCE:-https://api.mergify.com}" -o "$Z/idt.json" 2>/dev/null
+            local idt; idt=$(jq -r '.value // empty' "$Z/idt.json" 2>/dev/null); rm -f "$Z/idt.json" "$Z/auth_gh"
+            if [ -z "$idt" ]; then echo "EXCHANGE no GitHub ID token"; return 0; fi
+            echo "::add-mask::$idt"
+            ( umask 077; IDT="$idt" jq -nc '{id_token:env.IDT}' > "$Z/x.json" ); unset idt
+            local code; code=$(curl -sS -m 30 -X POST "$API/ci/oidc/exchange" -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              --data-binary @"$Z/x.json" -o "$Z/xr.json" -w '%{http_code}' 2>/dev/null); rm -f "$Z/x.json"
+            local mrt; mrt=$(jq -r '.token // empty' "$Z/xr.json" 2>/dev/null)
+            if [ -n "$mrt" ]; then
+              echo "::add-mask::$mrt"
+              ( umask 077; printf 'Authorization: Bearer %s\n' "$mrt" > "$Z/auth_mrt"; printf '%s' "$mrt" > "$Z/mrt" ); unset mrt
+              MRT_OK=1; echo "EXCHANGE -> $code got_token"
+            else
+              echo "EXCHANGE -> $code refused err=$(jq -r '(.error_code // .code // "-")|tostring' "$Z/xr.json" 2>/dev/null | head -c 64)"
+            fi
+            rm -f "$Z/xr.json"; sleep "$SLEEP"
+          }
+
+          # check_grants : prints the mrt_ grants and binding claims; exit 0 only if EXACTLY ci_reporting:write on REPO_A_ID
+          check_grants() {
+            [ -s "$Z/mrt" ] || { echo "GRANTS n/a"; return 1; }
+            python3 -I - "$Z/mrt" "$REPO_A_ID" <<'PY'
+          import sys, json, base64
+          try:
+              t = open(sys.argv[1]).read().strip()
+              t = t[4:] if t.startswith("mrt_") else t
+              p = t.split(".")[1]; p += "=" * (-len(p) % 4)
+              c = json.loads(base64.urlsafe_b64decode(p))
+              perms = c.get("permissions") or {}
+              shown = ",".join(f"{k}:{v}" for k, v in sorted(perms.items())) if isinstance(perms, dict) else str(perms)
+              print("GRANTS", shown or "-", "| repository_id=%s event=%s ref=%s" % (c.get("repository_id"), c.get("event"), c.get("ref")))
+              ok = perms == {"ci_reporting": "write"} and str(c.get("repository_id")) == sys.argv[2] and c.get("ref") == "refs/heads/main"
+              sys.exit(0 if ok else 1)
+          except Exception as e:
+              print("GRANTS unreadable", type(e).__name__); sys.exit(1)
+          PY
+          }
+
+          # judge MODE : MODE=families prints families with a CANDIDATE row; MODE=verdict prints + writes the summary
+          judge() { python3 -I "$RUNNER_TEMP/zz_judge.py" "$1" "$Z/results" "$Z/changed" "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
+          ZZLIB
+          cat > "$RUNNER_TEMP/zz_judge.py" <<'PY'
+          # zz_judge.py MODE RESULTS CHANGED SUMMARY  (reads only the TSV the helpers wrote)
+          import sys, os
+          mode, res, chg, summ = sys.argv[1:5]
+          rows = []
+          for line in open(res):
+              f = line.rstrip("\n").split("\t")
+              if len(f) < 6:
+                  continue
+              rows.append((f + ["-"] * 9)[:9])
+          cal = {r[0]: r[6] for r in rows if r[0].startswith("N:") and r[1] == "2026-12-14"}
+          void, cand, inc, uncal, plan = [], [], [], [], []
+          for r in rows:
+              l, v, c, e, x, m, cls, ck, fam = r
+              p = l.split(":", 1)[0]
+              if p == "C" and m != "ok":
+                  void.append(r)
+              elif m == "PLAN":
+                  plan.append(r)
+              elif p == "N" and m == "UNEXPECTED":
+                  uncal.append(r)
+              elif p in ("T", "G") and m == "UNEXPECTED":
+                  calok = (ck == "-") or (cal.get(ck) == "AUTHZ")
+                  (cand if cls == "HANDLED" and calok else inc).append(r)
+          if mode == "families":
+              print(" ".join(sorted({r[8] for r in cand})))
+              sys.exit(0)
+          changed = [s.strip() for s in open(chg)] if os.path.exists(chg) else []
+          if void:
+              out = "VOID (a positive control failed: fix setup, rerun; do not read the other rows)"
+          elif cand or changed:
+              out = "CANDIDATE (a legacy/old-version write reached its handler while the same request on the current route was refused, or state changed): run README proof steps before claiming anything"
+          elif uncal or inc or plan:
+              out = "INCONCLUSIVE (deviations that the calibration cannot attribute; see lists and README)"
+          else:
+              out = "EXPECTED PATTERN (every write the token lacks was refused 403 or not served, on every version cell)"
+          def lst(name, rs):
+              if rs:
+                  print(f"{name}:")
+                  for r in rs:
+                      print(f"  {r[0]} v={r[1]} -> {r[2]} {r[6]} err={r[3]} (cal {r[7]}={cal.get(r[7], '-')})")
+          lst("VOID rows", void); lst("CANDIDATE rows", cand); lst("UNCALIBRATED N rows", uncal)
+          lst("INCONCLUSIVE rows", inc); lst("PLAN-gated rows", plan)
+          for s in changed:
+              print("STATE CHANGE:", s)
+          print("VERDICT:", out)
+          with open(summ, "a") as f:
+              f.write(f"### {os.environ.get('GITHUB_WORKFLOW', 'zz-l2-versions')} run {os.environ.get('GITHUB_RUN_ID', '-')}\n\n")
+              f.write("| row | version | http | class | error code | expected | | calibrated by |\n|---|---|---|---|---|---|---|---|\n")
+              for r in rows:
+                  f.write(f"| {r[0]} | {r[1]} | {r[2]} | {r[6]} | {r[3]} | {r[4].replace('|', ' or ')} | {r[5]} | {r[7]} |\n")
+              f.write("\n")
+              for name, rs in (("CANDIDATE", cand), ("UNCALIBRATED", uncal), ("INCONCLUSIVE", inc), ("PLAN", plan)):
+                  if rs:
+                      f.write(f"{name}: " + ", ".join(f"{r[0]}@{r[1]}" for r in rs) + "\n\n")
+              if changed:
+                  f.write("State changes:\n" + "".join(f"- {s}\n" for s in changed) + "\n")
+              f.write(f"**VERDICT: {out}**\n")
+          PY
+
+      - name: validate inputs
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          need ORG '^robenn044$' "$ORG"; need REPO_A '^mgfy-oidc-lab-old$' "$REPO_A"
+          VL=""
+          for v in $VERSIONS; do need VERSIONS "$VERRE" "$v"; case " $VL " in *" $v "*) ;; *) VL="$VL $v";; esac; done
+          case " $VL " in *" 2026-12-14 "*) ;; *) VL="$VL 2026-12-14";; esac
+          need GATED_VERSION "$VERRE" "$GATED_VERSION"
+          need HOLD '^([0-9]|1[0-5])$' "$HOLD"
+          [ -z "$FREEZE_ID" ] || need FREEZE_ID "$UUIDRE" "$FREEZE_ID"
+          [ -z "$QUAR_ID" ] || need QUAR_ID "$UUIDRE" "$QUAR_ID"
+          RID=$(python3 -I -c 'import uuid; print(uuid.uuid4())')
+          {
+            echo "VLIST=${VL# }"
+            echo "RID=$RID"
+            echo "LONG=$(printf 'z%.0s' $(seq 1 256))"
+          } >> "$GITHUB_ENV"
+          echo "cells:${VL} | random object id (exists nowhere): $RID"
+
+      - name: exchange (token never printed) + grant check
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          mint_mrt
+          [ "$MRT_OK" = 1 ] && ctrl C:exchange.lab-main-only ok || { ctrl C:exchange.lab-main-only UNEXPECTED; judge verdict; exit 1; }
+          # A token holding more than ci_reporting:write would make every 2xx below legitimate: void the run.
+          if check_grants; then ctrl C:grants.ci_reporting-only ok; else ctrl C:grants.ci_reporting-only UNEXPECTED; judge verdict; exit 1; fi
+
+      - name: phase 1a - positive controls (allowed ci_reporting operations)
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          for v in $VLIST; do
+            # C1: read the token IS allowed ("quarantines:read or ci_reporting:write")
+            V=$v preq C:ts.list ctl - 200 GET "$C/test-states?per_page=1"
+            if [ "$v" = none ]; then case "${RV:-}" in 2026-11-16*) ctrl C:no-header-serves-2026-11-16 ok;; *) ctrl C:no-header-serves-2026-11-16 UNEXPECTED;; esac; fi
+            # C2: write the token IS allowed, invalid body -> handler answers (422 expected) (shows what "HANDLED" looks like; writes nothing)
+            V=$v preq C:verdicts.badbody ctl - HANDLED POST "$C/test-session-verdicts" '{}'
+            # I1: second allowed write, invalid body (info only; 402 if scopes are not on the plan)
+            V=$v preq I:scopes.badbody ctl - '422|402|HANDLED' PUT "$P/commits/0000000000000000000000000000000000000000/scopes" '{}'
+          done
+
+      - name: phase 1b - current routes (N at 2026-12-14 = negative control/calibration; T at older cells)
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          # merge_queue_pause:write / merge_queue:read
+          cur R.pause.get       pause GET   "$P/merge-queue/pause"
+          cur R.pause.put.body  pause PUT   "$P/merge-queue/pause" '{}'
+          cur R.pause.put.long  pause PUT   "$P/merge-queue/pause" "{\"reason\":\"$LONG\"}"
+          # scheduled_freezes:write (random UUID that exists nowhere; malformed UUID; invalid body)
+          cur R.frz.postdel.id  freeze POST  "$P/scheduled_freeze/$RID/delete"
+          cur R.frz.postdel.bad freeze POST  "$P/scheduled_freeze/zz-not-a-uuid/delete"
+          cur R.frz.patch.id    freeze PATCH "$P/scheduled_freeze/$RID" '{}'
+          cur R.frz.post.body   freeze POST  "$P/scheduled_freeze" '{}'
+          # quarantines:write via test-states
+          cur R.ts.post.body    quar  POST   "$C/test-states" '{}'
+          cur R.ts.patch.id     quar  PATCH  "$C/test-states/$RID" '{}'
+          cur R.ts.del.id       quar  DELETE "$C/test-states/$RID"
+          # other non-CI writes reachable by OIDCCIToken (permission model of 2026-11-18 / grants of 2026-11-26)
+          cur R.mq.dequeue      other POST   "$P/merge-queue/pull/999999/dequeue"
+          cur R.mqpol.post.body other POST   "$O/merge-queue/policies" '{}'
+          cur R.mqpol.patch.id  other PATCH  "$O/merge-queue/policies/$RID" '{}'
+          cur R.mqpol.del.id    other DELETE "$O/merge-queue/policies/$RID"
+          cur R.products.body   other PUT    "/products/$ORG/$REPO_A" '{}'
+          cur R.confsim.body    other POST   "$P/configuration-simulator" '{}'
+          cur R.sim.body        other POST   "$P/simulator" '{}'
+
+      - name: phase 1c - legacy 2026-11-16 routes (the lead)
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          leg L.pause.get       pause  N:R.pause.get       GET    "$P/queue/pause"
+          leg L.pause.put.body  pause  N:R.pause.put.body  PUT    "$P/queue/pause" '{}'
+          leg L.pause.put.long  pause  N:R.pause.put.long  PUT    "$P/queue/pause" "{\"reason\":\"$LONG\"}"
+          leg L.frz.del.id      freeze N:R.frz.postdel.id  DELETE "$P/scheduled_freeze/$RID"
+          leg L.frz.del.bad     freeze N:R.frz.postdel.bad DELETE "$P/scheduled_freeze/zz-not-a-uuid"
+          leg L.q.post.body     quar   N:R.ts.post.body    POST   "$C/quarantines" '{}'
+          leg L.q.patch.id      quar   N:R.ts.patch.id     PATCH  "$C/quarantines/$RID" '{}'
+          leg L.q.del.id        quar   N:R.ts.del.id       DELETE "$C/quarantines/$RID"
+
+      # (*) PHASE 2 - CONDITIONAL NO-OP. DELETE of the pause changes nothing ONLY while the queue is
+      # not paused (a bypassed handler then answers "not paused"). If the queue were paused, a bypass
+      # would unpause it. Runs only when the Owner confirmed in the dashboard that it is NOT paused.
+      - name: phase 2 - unpause on a NOT paused queue (gated by queue_unpaused_confirmed)
+        if: inputs.queue_unpaused_confirmed
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          cur R.pause.del       pause DELETE "$P/merge-queue/pause"
+          leg L.pause.del       pause N:R.pause.del DELETE "$P/queue/pause"
+          leg L.pause.postdel   pause N:R.pause.del POST   "$P/queue/pause/delete"
+
+      # (**) PHASE 3 - STATE-CHANGING. Last, off by default. Only zz lab objects on REPO_A.
+      #   pause : legacy PUT pause (reason zz-l2-<run>), hold, then legacy DELETE to restore
+      #   freeze: legacy DELETE of the zz probe freeze FREEZE_ID
+      #   quar  : legacy PATCH issue_url of the zz probe QUAR_ID; legacy POST of a zz test on branch zz-never-branch
+      # Each family runs only if phases 1-2 found a CANDIDATE in it, unless force_gated=true.
+      - name: phase 3 - STATE-CHANGING writes (gated by state_change, default false)
+        if: inputs.state_change
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          FAMS=$(judge families)
+          [ "$FORCE_GATED" = true ] && FAMS="pause freeze quar"
+          echo "families eligible for phase 3: ${FAMS:-none}"
+          on() { case " $FAMS " in *" $1 "*) return 0;; esac; return 1; }
+          M="zz-l2-$GITHUB_RUN_ID"
+          if on pause; then
+            if [ "$Q_UNPAUSED" != true ]; then echo "pause rows skipped: queue_unpaused_confirmed is false"
+            else
+              # STATE-CHANGING: pauses REPO_A's merge queue if the legacy handler skips authz
+              V=$GATED_VERSION preq G:L.pause.put.real pause - AUTHZ PUT "$P/queue/pause" "{\"reason\":\"$M\"}"
+              if [ "${CODE:0:1}" = 2 ]; then
+                mark_changed "legacy PUT /queue/pause answered $CODE with reason $M (Owner: confirm the pause banner and the actor in the dashboard NOW)"
+                echo "HOLDING ${HOLD} min so the Owner can see the pause in the dashboard"; sleep $(( HOLD * 60 ))
+                # STATE-CHANGING: restore (unpause) through the same legacy route
+                V=$GATED_VERSION preq G:L.pause.del.real pause - AUTHZ DELETE "$P/queue/pause"
+                [ "${CODE:0:1}" = 2 ] && mark_changed "legacy DELETE /queue/pause answered $CODE (Owner: confirm the queue is unpaused)" \
+                  || echo "RESTORE FAILED: Owner must unpause REPO_A's merge queue in the dashboard"
+              fi
+            fi
+          fi
+          if on freeze; then
+            if [ -n "$FREEZE_ID" ]; then
+              # STATE-CHANGING: deletes the zz probe freeze if the legacy handler skips authz
+              V=$GATED_VERSION preq G:L.frz.del.real freeze - AUTHZ DELETE "$P/scheduled_freeze/$FREEZE_ID"
+              [ "${CODE:0:1}" = 2 ] && mark_changed "legacy DELETE /scheduled_freeze/$FREEZE_ID answered $CODE (Owner: confirm it is gone from the freeze list)"
+            else echo "freeze row skipped: no freeze_id"; fi
+          fi
+          if on quar; then
+            if [ -n "$QUAR_ID" ]; then
+              # STATE-CHANGING: sets issue_url on the zz probe quarantine/test state
+              V=$GATED_VERSION preq G:L.q.patch.real quar - AUTHZ PATCH "$C/quarantines/$QUAR_ID" "{\"issue_url\":\"https://example.invalid/$M\"}"
+              [ "${CODE:0:1}" = 2 ] && mark_changed "legacy PATCH /quarantines/$QUAR_ID answered $CODE (Owner: look for issue_url ending $M)"
+            else echo "quarantine PATCH row skipped: no quarantine_id"; fi
+            # STATE-CHANGING: creates a quarantine of a test that does not exist, on a branch that does not exist
+            V=$GATED_VERSION preq G:L.q.post.real quar - AUTHZ POST "$C/quarantines" "{\"test_name\":\"zz_l2_probe_$GITHUB_RUN_ID\",\"reason\":\"$M\",\"branch_name\":\"zz-never-branch\"}"
+            [ "${CODE:0:1}" = 2 ] && mark_changed "legacy POST /quarantines answered $CODE id=${OID:-?} test zz_l2_probe_$GITHUB_RUN_ID (Owner: confirm, then remove it)"
+          fi
+          true
+
+      - name: verdict
+        if: always()
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          judge verdict
+      - name: wipe
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/zz" "$RUNNER_TEMP/zz-lib.sh" "$RUNNER_TEMP/zz_judge.py"

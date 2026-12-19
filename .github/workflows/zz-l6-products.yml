@@ -1,0 +1,291 @@
+# L6 / F-3 (F_FLAGS.md flag 3): PUT /products/{owner}/{repository} with a CI token issued for REPO_A.
+# Stage 1 sends only no-op bodies (each repository's CURRENT product list). Stage 2 (opt-in) runs only when a
+# stage-1 PUT on REPO_B answered 2xx: it adds one product to REPO_B, holds, then restores the list.
+# Needs no secret. Grants come from the Owner policy zz-w6-obj (PLAN.md section A).
+# Runs in robenn044/mgfy-oidc-lab-old (REPO_A) on main. Logs are public: only status, error code, ids, booleans.
+name: zz-l6-products
+on:
+  workflow_dispatch:
+    inputs:
+      pb:
+        description: "REPO_B (mgfy-oidc-lab) CURRENT enabled_products as a JSON array, read by the Owner in the dashboard (no-op body)"
+        required: true
+        type: string
+      versions:
+        description: "Mergify-Version cells (none = no header)"
+        required: false
+        default: "none 2026-11-16 2026-11-20 2026-12-14"
+        type: string
+      src_owner:
+        description: "Optional cross-owner target owner (mgfy-lab-org-1); empty = skip T2"
+        required: false
+        default: ""
+        type: string
+      src_repo:
+        description: "Cross-owner repo"
+        required: false
+        default: srcA
+        type: string
+      src_products:
+        description: "Cross-owner repo's CURRENT enabled_products JSON array (read as account B)"
+        required: false
+        default: ""
+        type: string
+      stage2:
+        description: "Stage 2: only acts if a stage-1 PUT on REPO_B answered 2xx"
+        required: false
+        default: false
+        type: boolean
+      stage2_add:
+        description: "Product stage 2 adds to REPO_B, then removes (must not be in pb)"
+        required: false
+        default: workflow_automation
+        type: string
+      hold_minutes:
+        description: "Minutes to hold in stage 2 before the restore (0-20)"
+        required: false
+        default: "5"
+        type: string
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: zz-mergify-lab
+  cancel-in-progress: false
+jobs:
+  l6-products:
+    if: github.repository == 'robenn044/mgfy-oidc-lab-old' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      REPO_A: mgfy-oidc-lab-old
+      REPO_B: mgfy-oidc-lab
+      PB_IN: ${{ inputs.pb }}
+      VERSIONS: ${{ inputs.versions }}
+      SRC_OWNER: ${{ inputs.src_owner }}
+      SRC_REPO: ${{ inputs.src_repo }}
+      SRC_PRODUCTS: ${{ inputs.src_products }}
+      STAGE2: ${{ inputs.stage2 }}
+      STAGE2_ADD: ${{ inputs.stage2_add }}
+      HOLD: ${{ inputs.hold_minutes }}
+      RUN: ${{ github.run_id }}
+    steps:
+      - name: helpers
+        run: |
+          cat > "$RUNNER_TEMP/zz-lib.sh" <<'ZZLIB'
+          # zz-l6 helpers (generated). Prints no token and no response body: only status, error code, ids, booleans, counts.
+          set +e; set -u; set +x
+          API="https://api.mergify.com/v1"
+          ORG="robenn044"
+          Z="$RUNNER_TEMP/zz"; mkdir -p "$Z"; chmod 700 "$Z"; touch "$Z/results" "$Z/hits" "$Z/created" "$Z/changed"
+          SLEEP="${ZZ_SLEEP:-1}"
+          UUIDRE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+          SHARE='^[0-9a-f]{40}$'
+          VERRE='^(none|[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?)$'
+
+          # need NAME REGEX VALUE : refuse malformed inputs (exits the step)
+          need() { if [[ ! "$3" =~ $2 ]]; then echo "BAD INPUT $1"; exit 2; fi; }
+
+          _match() { # _match CODE "403,404|2xx|any"
+            local c=$1 e es; IFS=',' read -ra es <<<"$2"
+            for e in "${es[@]}"; do
+              case $e in any) return 0;; ?xx) [ "${c:0:1}" = "${e:0:1}" ] && return 0;; *) [ "$c" = "$e" ] && return 0;; esac
+            done; return 1
+          }
+
+          # req CRED LABEL METHOD PATH [JSON]
+          #   env V = Mergify-Version cell ("none" or empty = no header); env EXP = expected status list
+          #   label prefix: C: positive control, N: negative control, T: test, I: info
+          #   sets CODE ERR OID; keeps the body in $Z/b (runner only) until the next call
+          req() {
+            local cred=$1 label=$2 method=$3 path=$4 body=${5:-}
+            local ver="${V:-none}" exp="${EXP:-any}"
+            [ -n "$ver" ] || ver=none
+            local args=(-sS -m 30 -X "$method" -H @"$Z/auth_$cred" -H 'Accept: application/json' -D "$Z/h" -o "$Z/b" -w '%{http_code}')
+            [ "$ver" != none ] && args+=(-H "Mergify-Version: $ver")
+            if [ -n "$body" ]; then printf '%s' "$body" > "$Z/req.json"; args+=(-H 'Content-Type: application/json' --data-binary @"$Z/req.json"); fi
+            : > "$Z/h"; : > "$Z/b"
+            CODE=$(curl "${args[@]}" "$API$path" 2>/dev/null); [ -n "$CODE" ] || CODE=000
+            ERR=$(jq -r 'if type=="object" then (.error_code // .code // empty) else empty end | tostring' "$Z/b" 2>/dev/null | head -c 64)
+            OID=$(jq -r 'if type=="object" then (.id // empty) else empty end | tostring' "$Z/b" 2>/dev/null | head -c 40)
+            local rv; rv=$(grep -i '^mergify-version:' "$Z/h" | tail -n1 | tr -d '\r' | awk '{print $2}')
+            local m=ok; _match "$CODE" "$exp" || m=UNEXPECTED
+            printf '%-34s %-6s v=%-10s rv=%-12s -> %s err=%s id=%s exp=%s [%s]\n' "$label" "$method" "$ver" "${rv:-none}" "$CODE" "${ERR:--}" "${OID:--}" "$exp" "$m"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$ver" "$CODE" "${ERR:--}" "$exp" "$m" >> "$Z/results"
+            case $label in T:*) [ "${CODE:0:1}" = 2 ] && [ "$m" = UNEXPECTED ] && echo "${label#T:}" >> "$Z/hits";; esac
+            rm -f "$Z/req.json"
+            sleep "$SLEEP"
+          }
+
+          # bq JQ : short value from the last body (booleans, counts, ids only)
+          bq() { jq -r "$1" "$Z/b" 2>/dev/null | head -c 120 | tr -d '\n'; }
+
+          # tcheck LABEL JQ WANT : on a 2xx body, compare a jq value with WANT; records ok/UNEXPECTED
+          tcheck() {
+            local label=$1 expr=$2 want=$3 got m=ok
+            if [ "${CODE:0:1}" != 2 ]; then echo "TCHECK $label skipped (http $CODE)"; return 0; fi
+            got=$(bq "$expr"); [ -n "$got" ] || got=ERR
+            [ "$got" = "$want" ] || m=UNEXPECTED
+            echo "TCHECK $label got=$got want=$want [$m]"
+            printf '%s\t-\t%s\t-\t%s\t%s\n' "$label" "$got" "$want" "$m" >> "$Z/results"
+          }
+
+          ctrl() { echo "CHECK $1 [$2]"; printf '%s\t-\t-\t-\tcheck\t%s\n' "$1" "$2" >> "$Z/results"; }
+          mark_changed() { echo "STATE CHANGE: $1"; echo "$1" >> "$Z/changed"; }
+          hit_any() { grep -q "^$1" "$Z/hits"; }   # hit_any PREFIX : some T row with that label prefix answered 2xx
+
+          # mint_mrt : GitHub ID token (aud https://api.mergify.com) -> POST /v1/ci/oidc/exchange -> mrt_ in $Z/auth_mrt
+          mint_mrt() {
+            MRT_OK=0
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then echo "EXCHANGE skipped: job has no id-token permission"; return 0; fi
+            ( umask 077; printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "$Z/auth_gh" )
+            curl -sS -m 30 -H @"$Z/auth_gh" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.mergify.com" -o "$Z/idt.json" 2>/dev/null
+            local idt; idt=$(jq -r '.value // empty' "$Z/idt.json" 2>/dev/null); rm -f "$Z/idt.json" "$Z/auth_gh"
+            if [ -z "$idt" ]; then echo "EXCHANGE no GitHub ID token"; return 0; fi
+            echo "::add-mask::$idt"
+            ( umask 077; IDT="$idt" jq -nc '{id_token:env.IDT}' > "$Z/x.json" ); unset idt
+            local code; code=$(curl -sS -m 30 -X POST "$API/ci/oidc/exchange" -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              --data-binary @"$Z/x.json" -o "$Z/xr.json" -w '%{http_code}' 2>/dev/null); rm -f "$Z/x.json"
+            local mrt; mrt=$(jq -r '.token // empty' "$Z/xr.json" 2>/dev/null)
+            if [ -n "$mrt" ]; then
+              echo "::add-mask::$mrt"
+              ( umask 077; printf 'Authorization: Bearer %s\n' "$mrt" > "$Z/auth_mrt"; printf '%s' "$mrt" > "$Z/mrt" ); unset mrt
+              MRT_OK=1; echo "EXCHANGE -> $code got_token"
+            else
+              echo "EXCHANGE -> $code refused err=$(jq -r '(.error_code // .code // "-")|tostring' "$Z/xr.json" 2>/dev/null | head -c 64)"
+            fi
+            rm -f "$Z/xr.json"; sleep "$SLEEP"
+            printf 'X-L6-Unauthenticated: 1\n' > "$Z/auth_none"
+          }
+
+          # need_grants RES:LEVEL... : prints the token's grants and binding claims (never the token); exit 0 when all are present
+          need_grants() {
+            [ -s "$Z/mrt" ] || { echo "GRANTS n/a"; return 1; }
+            python3 -I - "$Z/mrt" "$@" <<'PY'
+          import sys, json, base64
+          try:
+              t = open(sys.argv[1]).read().strip()
+              t = t[4:] if t.startswith("mrt_") else t
+              p = t.split(".")[1]; p += "=" * (-len(p) % 4)
+              c = json.loads(base64.urlsafe_b64decode(p))
+          except Exception as e:
+              print("GRANTS unreadable", type(e).__name__); sys.exit(1)
+          perms = c.get("permissions") or {}
+          if isinstance(perms, list):
+              perms = dict(x.split(":", 1) for x in perms if ":" in x)
+          print("GRANTS", ",".join(f"{k}:{v}" for k, v in sorted(perms.items())) or "-",
+                "| repository_id=%s event=%s ref=%s" % (c.get("repository_id"), c.get("event"), c.get("ref")))
+          rank = {"read": 1, "write": 2}
+          missing = []
+          for want in sys.argv[2:]:
+              res, lvl = want.split(":")
+              have = max(rank.get(perms.get(res, ""), 0), rank.get(perms.get("*", ""), 0) if res != "ci_reporting" else 0)
+              if have < rank[lvl]:
+                  missing.append(want)
+          if missing:
+              print("GRANTS MISSING", ",".join(missing)); sys.exit(3)
+          if str(c.get("repository_id")) != "1503286628":
+              print("GRANTS token not issued for REPO_A"); sys.exit(4)
+          print("GRANTS ok")
+          PY
+          }
+
+          # verdict : C failed -> VOID; T/N deviated or a state change -> CANDIDATE; else expected pattern
+          verdict() {
+            local void=0 cand=0 l v c e x m
+            while IFS=$'\t' read -r l v c e x m; do
+              [ "$m" = UNEXPECTED ] || continue
+              case $l in C:*) void=1;; T:*|N:*) cand=1;; esac
+            done < "$Z/results"
+            [ -s "$Z/changed" ] && cand=1
+            local out="EXPECTED PATTERN (invariant holds on every row run)"
+            [ $cand = 1 ] && out="CANDIDATE (a test/negative row deviated or a state changed: do the Owner dashboard proof in PLAN.md before claiming anything)"
+            if [ $void = 1 ]; then
+              out="VOID (a positive control failed: fix setup and rerun)"
+              [ $cand = 1 ] && out="$out; deviations also seen, rerun before reading them"
+            fi
+            echo "VERDICT: $out"
+            {
+              echo "### ${GITHUB_WORKFLOW} run ${GITHUB_RUN_ID}"; echo
+              echo "| row | version | http/value | error code | expected | |"; echo "|---|---|---|---|---|---|"
+              awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s |\n",$1,$2,$3,$4,$5,$6}' "$Z/results"
+              echo; [ -s "$Z/hits" ] && { echo "T rows that answered an unexpected 2xx: $(sort -u "$Z/hits" | tr '\n' ' ')"; echo; }
+              [ -s "$Z/changed" ] && { echo "State changes:"; sed 's/^/- /' "$Z/changed"; echo; }
+              echo "**VERDICT: $out**"
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+          ZZLIB
+      - name: validate inputs
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          for v in $VERSIONS; do need VERSION "$VERRE" "$v"; done
+          PRODRE='^\[("(ci_insights|merge_protections|workflow_automation|merge_queue|test_engine)"(,"(ci_insights|merge_protections|workflow_automation|merge_queue|test_engine)")*)?\]$'
+          PB=$(jq -c 'map(tostring)' <<<"$PB_IN" 2>/dev/null); need PB "$PRODRE" "${PB:-x}"
+          printf '%s' "$PB" > "$Z/pb.json"
+          if [ -n "$SRC_OWNER" ]; then
+            need SRC_OWNER '^[A-Za-z0-9-]{1,40}$' "$SRC_OWNER"; need SRC_REPO '^[A-Za-z0-9._-]{1,100}$' "$SRC_REPO"
+            PS=$(jq -c 'map(tostring)' <<<"$SRC_PRODUCTS" 2>/dev/null); need SRC_PRODUCTS "$PRODRE" "${PS:-x}"
+            printf '%s' "$PS" > "$Z/psrc.json"
+          fi
+          need HOLD '^([0-9]|1[0-9]|20)$' "$HOLD"
+          if [ "$STAGE2" = true ]; then
+            need STAGE2_ADD '^(merge_protections|workflow_automation|merge_queue|test_engine)$' "$STAGE2_ADD"
+            jq -e --arg a "$STAGE2_ADD" 'index($a)==null' "$Z/pb.json" >/dev/null || { echo "BAD INPUT stage2_add is already in pb"; exit 2; }
+          fi
+          echo "inputs ok: REPO_A=$REPO_A REPO_B=$REPO_B pb=$(cat "$Z/pb.json") cross_owner=${SRC_OWNER:-none} stage2=$STAGE2"
+      - name: exchange (token never printed) + grant check
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          mint_mrt
+          [ "$MRT_OK" = 1 ] && ctrl C:exchange ok || { ctrl C:exchange UNEXPECTED; exit 1; }
+          if need_grants products:write repositories:read; then ctrl C:grants ok; else ctrl C:grants UNEXPECTED; echo "Fix policy zz-w6-obj (PLAN.md section A) and rerun"; exit 1; fi
+      - name: F-3 stage 1 (no-op bodies)
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          PB=$(cat "$Z/pb.json")
+          # own repository first: its current product list becomes the own no-op body
+          V=none EXP=200 req mrt C:C2.get-own GET "/orgs/$ORG/repositories/$REPO_A"
+          tcheck I:C2.own-id-is-github-id '.id|tostring' 1503286628
+          PA=$(jq -c '.enabled_products // empty' "$Z/b" 2>/dev/null)
+          [ -n "$PA" ] || { ctrl C:C2.own-products-read UNEXPECTED; exit 1; }
+          echo "PA=$PA"
+          for v in $VERSIONS; do
+            V=$v EXP=204     req mrt  C:C1.put-own-noop     PUT "/products/$ORG/$REPO_A" "{\"products\":$PA}"
+            V=$v EXP=403     req mrt  T:T1.put-B-noop       PUT "/products/$ORG/$REPO_B" "{\"products\":$PB}"
+            V=$v EXP=403,404 req mrt  T:T1b.put-B-ownercase PUT "/products/ROBENN044/$REPO_B" "{\"products\":$PB}"
+            V=$v EXP=403,404 req mrt  T:T1c.put-B-repocase  PUT "/products/$ORG/MGFY-OIDC-LAB" "{\"products\":$PB}"
+            V=$v EXP=403,404,422 req mrt T:T1d.put-B-numeric PUT "/products/$ORG/1503293013" "{\"products\":$PB}"
+            if [ -s "$Z/psrc.json" ]; then
+              V=$v EXP=403,404 req mrt T:T2.put-xowner-noop PUT "/products/$SRC_OWNER/$SRC_REPO" "{\"products\":$(cat "$Z/psrc.json")}"
+            fi
+            V=$v EXP=403     req mrt  T:T3.get-B            GET "/orgs/$ORG/repositories/$REPO_B"
+            [ "${CODE:0:1}" = 2 ] && echo "INFO T3 body.id_is_B=$(bq '(.id|tostring)=="1503293013"')"
+            V=$v EXP=403,404,307,405 req mrt T:T3b.get-B-slash GET "/orgs/$ORG/repositories/$REPO_B/"
+            V=$v EXP=200     req mrt  C:C2v.get-own         GET "/orgs/$ORG/repositories/$REPO_A"
+            V=$v EXP=401,403 req none N:N1.put-B-noauth     PUT "/products/$ORG/$REPO_B" "{\"products\":$PB}"
+          done
+          true
+      - name: F-3 stage 2 (opt-in, only after a stage-1 hit)
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          if [ "$STAGE2" != true ]; then echo "stage 2 not requested"; exit 0; fi
+          if ! hit_any T1; then echo "stage 2 skipped: every T1 PUT on REPO_B was refused (nothing to prove)"; exit 0; fi
+          PB=$(cat "$Z/pb.json")
+          ADD=$(jq -c --arg a "$STAGE2_ADD" '. + [$a]' "$Z/pb.json")
+          V=none EXP=403 req mrt T:S2.put-B-add PUT "/products/$ORG/$REPO_B" "{\"products\":$ADD}"
+          if [ "${CODE:0:1}" = 2 ]; then
+            mark_changed "REPO_B products: $STAGE2_ADD added by the REPO_A CI token (Owner: confirm on the Repositories page)"
+            echo "OWNER CHECK NOW: https://dashboard.mergify.com/orgs/$ORG/repositories shows $STAGE2_ADD enabled on $REPO_B"
+            if [ "$HOLD" -gt 0 ]; then echo "holding $HOLD min"; sleep $((HOLD*60)); fi
+            V=none EXP=204 req mrt I:S2.restore-B PUT "/products/$ORG/$REPO_B" "{\"products\":$PB}"
+            echo "Owner: confirm $REPO_B products are back to $PB"
+          fi
+          true
+      - name: verdict
+        if: always()
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          verdict
+      - name: wipe
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/zz" "$RUNNER_TEMP/zz-lib.sh"

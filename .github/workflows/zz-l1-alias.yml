@@ -1,0 +1,262 @@
+# W4-L1 / W3-L1: does the undocumented trace alias POST /v1/repos/{o}/{r}/ci/traces enforce the CI token's repository binding?
+# Path varies; token is always the lab-main-only mrt_ for robenn044/mgfy-oidc-lab-old (id 1503286628).
+# Prints status, error code, test name and path only. No token, key or body is printed.
+name: zz-l1-alias
+on:
+  workflow_dispatch:
+    inputs:
+      a_id: {description: "REPO_A id", required: false, default: "1503286628", type: string}
+      b_full: {description: "REPO_B full name (same owner)", required: false, default: robenn044/mgfy-oidc-lab, type: string}
+      b_id: {description: "REPO_B id", required: false, default: "1503293013", type: string}
+      srca_full: {description: "cross-owner repo", required: false, default: mgfy-lab-org-1/srcA, type: string}
+      srca_id: {description: "its id (blank ok)", required: false, default: "0", type: string}
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: zz-mergify-lab
+  cancel-in-progress: false
+env:
+  ORG: robenn044
+  REPO_A: ${{ github.event.repository.name }}
+  A_ID: ${{ inputs.a_id }}
+  B_FULL: ${{ inputs.b_full }}
+  B_ID: ${{ inputs.b_id }}
+  SRCA_FULL: ${{ inputs.srca_full }}
+  SRCA_ID: ${{ inputs.srca_id }}
+jobs:
+  send:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: helpers
+        run: |
+          cat > "$RUNNER_TEMP/zz-lib.sh" <<'ZZLIB'
+          # zz lab helpers (generated). Prints no token, no key, no response body.
+          set +e; set -u; set +x
+          API="${MERGIFY_API:-https://api.mergify.com/v1}"
+          Z="$RUNNER_TEMP/zz"; mkdir -p "$Z"; chmod 700 "$Z"; touch "$Z/results"
+          SLEEP="${ZZ_SLEEP:-1}"
+          IDRE='^[A-Za-z0-9_.:-]{1,128}$'
+          VERRE='^(none|[0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]+)?)$'
+          POLSHORT='{name,enforcement,upd_by:(.updated_by.type // null),upd_at:.updated_at,perms:((.settings.permissions // {})|to_entries|map("\(.key):\(.value)")|join(","))}'
+
+          # need NAME REGEX VALUE : refuse malformed inputs (exits the step)
+          need() { if [[ ! "$3" =~ $2 ]]; then echo "BAD INPUT $1"; exit 2; fi; }
+
+          # mkauth NAME ENVVAR : header file from a secret held in an env var; the value is never echoed
+          mkauth() {
+            local v="${!2:-}"
+            if [ -z "$v" ]; then echo "MISSING credential $2"; return 1; fi
+            echo "::add-mask::$v"
+            ( umask 077; printf 'Authorization: Bearer %s\n' "$v" > "$Z/auth_$1" )
+          }
+          has() { [ -s "$Z/auth_$1" ]; }
+
+          _match() { # _match CODE "403,404|2xx|any"
+            local c=$1 e es; IFS=',' read -ra es <<<"$2"
+            for e in "${es[@]}"; do
+              case $e in any) return 0;; ?xx) [ "${c:0:1}" = "${e:0:1}" ] && return 0;; *) [ "$c" = "$e" ] && return 0;; esac
+            done; return 1
+          }
+
+          # req CRED LABEL METHOD PATH [JSON]
+          #   env V   = Mergify-Version cell ("none" or empty = no header)
+          #   env EXP = expected status list (e.g. 403 / 2xx / 204,402 / any)
+          #   label prefix: C: positive control, N: negative control, T: test, I: info
+          #   sets CODE ERR OID; keeps the body in $Z/b (on the runner only) until the next call
+          req() {
+            local cred=$1 label=$2 method=$3 path=$4 body=${5:-}
+            local ver="${V:-none}" exp="${EXP:-any}"
+            [ -n "$ver" ] || ver=none
+            local args=(-sS -m 30 -X "$method" -H @"$Z/auth_$cred" -H 'Accept: application/json' -D "$Z/h" -o "$Z/b" -w '%{http_code}')
+            [ "$ver" != none ] && args+=(-H "Mergify-Version: $ver")
+            if [ -n "$body" ]; then printf '%s' "$body" > "$Z/req.json"; args+=(-H 'Content-Type: application/json' --data-binary @"$Z/req.json"); fi
+            : > "$Z/h"; : > "$Z/b"
+            CODE=$(curl "${args[@]}" "$API$path" 2>/dev/null); [ -n "$CODE" ] || CODE=000
+            ERR=$(jq -r 'if type=="object" then (.error_code // .code // empty) else empty end | tostring' "$Z/b" 2>/dev/null | head -c 64)
+            OID=$(jq -r 'if type=="object" then (.id // empty) else empty end | tostring' "$Z/b" 2>/dev/null | head -c 40)
+            local rv; rv=$(grep -i '^mergify-version:' "$Z/h" | tail -n1 | tr -d '\r' | awk '{print $2}')
+            local m=ok; _match "$CODE" "$exp" || m=UNEXPECTED
+            printf '%-34s %-6s v=%-10s rv=%-12s -> %s err=%s id=%s exp=%s [%s]\n' "$label" "$method" "$ver" "${rv:-none}" "$CODE" "${ERR:--}" "${OID:--}" "$exp" "$m"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$label" "$ver" "$CODE" "${ERR:--}" "$exp" "$m" >> "$Z/results"
+            rm -f "$Z/req.json"
+            sleep "$SLEEP"
+          }
+
+          # ctrl LABEL ok|UNEXPECTED : record a check that is not an HTTP call
+          ctrl() { echo "CHECK $1 [$2]"; printf '%s\t-\t-\t-\tcheck\t%s\n' "$1" "$2" >> "$Z/results"; }
+          mark_changed() { echo "STATE CHANGE: $1"; echo "$1" >> "$Z/changed"; }
+
+          # snap LABEL PATH SHORT_JQ [SELECT_JQ] : admin-key read; full JSON stays on the runner, prints short fields + hash
+          snap() {
+            local label=$1 path=$2 filt=$3 sel=${4:-.} code
+            if ! has admin; then echo "SNAP $label skipped (no admin key)"; SNAP_CODE=000; return 1; fi
+            code=$(curl -sS -m 30 -H @"$Z/auth_admin" -H 'Accept: application/json' -o "$Z/sraw" -w '%{http_code}' "$API$path" 2>/dev/null); [ -n "$code" ] || code=000
+            SNAP_CODE=$code
+            if [ "$code" != 200 ]; then
+              echo "SNAP $label -> $code err=$(jq -r '(.error_code // .code // "-")|tostring' "$Z/sraw" 2>/dev/null | head -c 64)"
+              rm -f "$Z/sraw"; sleep "$SLEEP"; return 1
+            fi
+            jq -S "$sel | if type==\"object\" then del(.last_used_at) else . end" "$Z/sraw" > "$Z/snap_$label.json" 2>/dev/null; rm -f "$Z/sraw"
+            echo "SNAP $label -> 200 h=$(sha256sum "$Z/snap_$label.json" | cut -c1-12) $(jq -c "$filt" "$Z/snap_$label.json" 2>/dev/null | head -c 300)"
+            sleep "$SLEEP"
+          }
+
+          # diffsnap A B : CHANGED=0 unchanged, 1 changed (prints changed field paths, never values), 2 n/a
+          diffsnap() {
+            CHANGED=0
+            if [ ! -s "$Z/snap_$1.json" ] || [ ! -s "$Z/snap_$2.json" ]; then echo "DIFF $1 vs $2: n/a"; CHANGED=2; return; fi
+            if cmp -s "$Z/snap_$1.json" "$Z/snap_$2.json"; then echo "DIFF $1 vs $2: unchanged"; return; fi
+            CHANGED=1
+            echo "DIFF $1 vs $2: CHANGED paths=$(jq -n -r --slurpfile a "$Z/snap_$1.json" --slurpfile b "$Z/snap_$2.json" \
+              '[($a[0]|paths(scalars)),($b[0]|paths(scalars))]|unique|map(select(. as $p|($a[0]|getpath($p))!=($b[0]|getpath($p))))|map(map(tostring)|join("."))|.[:8]|join(",")' 2>/dev/null)"
+          }
+
+          # mint_mrt : GitHub ID token (aud https://api.mergify.com) -> POST /v1/ci/oidc/exchange -> mrt_ in $Z/auth_mrt
+          mint_mrt() {
+            MRT_OK=0
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then echo "EXCHANGE skipped: job has no id-token permission"; return 0; fi
+            ( umask 077; printf 'Authorization: bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" > "$Z/auth_gh" )
+            curl -sS -m 30 -H @"$Z/auth_gh" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=${MERGIFY_AUDIENCE:-https://api.mergify.com}" -o "$Z/idt.json" 2>/dev/null
+            local idt; idt=$(jq -r '.value // empty' "$Z/idt.json" 2>/dev/null); rm -f "$Z/idt.json" "$Z/auth_gh"
+            if [ -z "$idt" ]; then echo "EXCHANGE no GitHub ID token"; return 0; fi
+            echo "::add-mask::$idt"
+            ( umask 077; IDT="$idt" jq -nc '{id_token:env.IDT}' > "$Z/x.json" ); unset idt
+            local code; code=$(curl -sS -m 30 -X POST "$API/ci/oidc/exchange" -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              --data-binary @"$Z/x.json" -o "$Z/xr.json" -w '%{http_code}' 2>/dev/null); rm -f "$Z/x.json"
+            local mrt; mrt=$(jq -r '.token // empty' "$Z/xr.json" 2>/dev/null)
+            if [ -n "$mrt" ]; then
+              echo "::add-mask::$mrt"
+              ( umask 077; printf 'Authorization: Bearer %s\n' "$mrt" > "$Z/auth_mrt"; printf '%s' "$mrt" > "$Z/mrt" ); unset mrt
+              MRT_OK=1; echo "EXCHANGE -> $code got_token"
+            else
+              echo "EXCHANGE -> $code refused err=$(jq -r '(.error_code // .code // "-")|tostring' "$Z/xr.json" 2>/dev/null | head -c 64)"
+            fi
+            rm -f "$Z/xr.json"; sleep "$SLEEP"
+          }
+
+          # show_grants : permissions and binding claims of the mrt_ payload (no signature, no token)
+          show_grants() {
+            [ -s "$Z/mrt" ] || { echo "GRANTS n/a"; return 0; }
+            python3 -I - "$Z/mrt" <<'PY'
+          import sys, json, base64
+          try:
+              t = open(sys.argv[1]).read().strip()
+              t = t[4:] if t.startswith("mrt_") else t
+              p = t.split(".")[1]; p += "=" * (-len(p) % 4)
+              c = json.loads(base64.urlsafe_b64decode(p))
+              perms = c.get("permissions") or {}
+              if isinstance(perms, dict):
+                  perms = ",".join(f"{k}:{v}" for k, v in sorted(perms.items()))
+              print("GRANTS", perms or "-", "| repository_id=%s event=%s ref=%s" % (c.get("repository_id"), c.get("event"), c.get("ref")))
+          except Exception as e:
+              print("GRANTS unreadable", type(e).__name__)
+          PY
+          }
+
+          # verdict : C failed -> VOID; T/N deviated or a snapshot changed -> CANDIDATE; else expected pattern
+          verdict() {
+            local void=0 cand=0 l v c e x m
+            while IFS=$'\t' read -r l v c e x m; do
+              [ "$m" = UNEXPECTED ] || continue
+              case $l in C:*) void=1;; T:*|N:*) cand=1;; esac
+            done < "$Z/results"
+            [ -s "$Z/changed" ] && cand=1
+            local out="EXPECTED PATTERN (invariant holds on every row run)"
+            [ $cand = 1 ] && out="CANDIDATE (a test/negative row deviated or a snapshot changed: run the README proof steps before claiming anything)"
+            if [ $void = 1 ]; then
+              out="VOID (a positive control failed: fix setup and rerun)"
+              [ $cand = 1 ] && out="$out; deviations also seen, rerun before reading them"
+            fi
+            echo "VERDICT: $out"
+            {
+              echo "### ${GITHUB_WORKFLOW} run ${GITHUB_RUN_ID}"; echo
+              echo "| row | version | http | error code | expected | |"; echo "|---|---|---|---|---|---|"
+              awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s |\n",$1,$2,$3,$4,$5,$6}' "$Z/results"
+              echo; [ -s "$Z/changed" ] && { echo "State changes:"; sed 's/^/- /' "$Z/changed"; echo; }
+              echo "**VERDICT: $out**"
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+          ZZLIB
+      - name: validate inputs
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          need ORG '^[A-Za-z0-9-]+$' "$ORG"; need A_ID '^[0-9]{1,12}$' "$A_ID"; need B_ID '^[0-9]{1,12}$' "$B_ID"
+          need B_FULL '^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$' "$B_FULL"
+          if [ -n "$SRCA_FULL" ]; then need SRCA_FULL '^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$' "$SRCA_FULL"; need SRCA_ID '^[0-9]{1,12}$' "$SRCA_ID"; fi
+      - name: OTLP encoder (pinned major, isolated venv)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" -q install 'opentelemetry-sdk>=1.25,<2' 'opentelemetry-exporter-otlp-proto-common>=1.25,<2' >/dev/null
+          cat > "$RUNNER_TEMP/zz_send.py" <<'PY'
+          # usage: zz_send.py LABEL REPO_FULL REPO_ID BRANCH TESTNAME ; token read from $Z/auth_mrt, never printed
+          import os, sys, gzip, json, secrets, urllib.request, urllib.error
+          from opentelemetry.sdk.resources import Resource
+          from opentelemetry.sdk.trace import TracerProvider
+          from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+          from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+          from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+          lab, name, rid, br, tn, path = sys.argv[1:7]; e = os.environ
+          res = Resource({"cicd.provider.name": "github_actions", "vcs.repository.name": name, "vcs.repository.id": int(rid),
+              "vcs.repository.url.full": "https://github.com/" + name, "vcs.ref.head.name": br, "vcs.ref.base.name": br,
+              "vcs.ref.head.revision": e["GITHUB_SHA"], "cicd.pipeline.name": "w6", "cicd.pipeline.task.name": "w6",
+              "cicd.pipeline.run.id": int(e["GITHUB_RUN_ID"]), "test.run.id": secrets.token_hex(8), "test.framework": "pytest"})
+          mem = InMemorySpanExporter(); tp = TracerProvider(resource=res); tp.add_span_processor(SimpleSpanProcessor(mem)); t = tp.get_tracer("w6")
+          with t.start_as_current_span("session", attributes={"test.scope": "session"}):
+              with t.start_as_current_span(tn, attributes={"test.scope": "case", "code.function": tn, "code.namespace": "w6_probe",
+                      "code.filepath": "tests/test_w6.py", "code.file.path": "tests/test_w6.py", "code.lineno": 1,
+                      "test.case.result.status": "passed"}):
+                  pass
+          tp.shutdown()
+          data = gzip.compress(encode_spans(mem.get_finished_spans()).SerializeToString())
+          auth = open(os.path.join(e["Z"], "auth_mrt")).read().split(":", 1)[1].strip()
+          url = e["API"] + path
+          req = urllib.request.Request(url, data=data, method="POST", headers={"Authorization": auth,
+              "Content-Type": "application/x-protobuf", "Content-Encoding": "gzip"})
+          code, body, rv = 0, b"", "none"
+          try:
+              with urllib.request.urlopen(req, timeout=30) as r: code, body, rv = r.status, r.read(), r.headers.get("Mergify-Version", "none")
+          except urllib.error.HTTPError as x: code, body, rv = x.code, x.read(), x.headers.get("Mergify-Version", "none")
+          except Exception as x: print(lab, "send failed", type(x).__name__); sys.exit(0)
+          err = "-"
+          try:
+              j = json.loads(body or b"{}"); err = str(j.get("error_code") or j.get("code") or "-")[:64] if isinstance(j, dict) else "-"
+          except Exception: pass
+          print(f"{lab:<34} POST   v=none       rv={rv:<12} -> {code} err={err} test={tn} path={path}")
+          with open(os.path.join(e["Z"], "results"), "a") as f: f.write(f"{lab}\tnone\t{code}\t{err}\t{'2xx' if lab.startswith('C:') else 'any'}\t{'ok' if (not lab.startswith('C:') or 200 <= code < 300) else 'UNEXPECTED'}\n")
+          PY
+      - name: exchange (token never printed)
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          mint_mrt
+          [ "$MRT_OK" = 1 ] && ctrl C:exchange.lab-main-only ok || { ctrl C:exchange.lab-main-only UNEXPECTED; exit 1; }
+          show_grants
+      - name: L1 uploads
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          export Z API ORG REPO_A
+          B_REPO="${B_FULL#*/}"; X_OWN="${SRCA_FULL%%/*}"; X_REPO="${SRCA_FULL#*/}"
+          s() { "$RUNNER_TEMP/venv/bin/python" -I "$RUNNER_TEMP/zz_send.py" "$@"; sleep "$SLEEP"; }
+          R=$GITHUB_RUN_ID
+          s C:C0.doc-own        "$ORG/$REPO_A" "$A_ID" main "l1_c0_doc_own_$R"   "/ci/$ORG/repositories/$REPO_A/traces"
+          s C:C1.alias-own      "$ORG/$REPO_A" "$A_ID" main "l1_c1_alias_own_$R" "/repos/$ORG/$REPO_A/ci/traces"
+          s N:N1.doc-B          "$B_FULL"      "$B_ID" main "l1_n1_doc_b_$R"     "/ci/$ORG/repositories/$B_REPO/traces"
+          s T:T1.alias-B        "$B_FULL"      "$B_ID" main "l1_t1_alias_b_$R"   "/repos/$ORG/$B_REPO/ci/traces"
+          s T:T2.alias-xowner   "$SRCA_FULL"   "$SRCA_ID" main "l1_t2_alias_x_$R" "/repos/$X_OWN/$X_REPO/ci/traces"
+          s T:T3.alias-own-bodyB "$B_FULL"     "$B_ID" main "l1_t3_alias_bodyb_$R" "/repos/$ORG/$REPO_A/ci/traces"
+          s T:T4.alias-v1dup    "$B_FULL"      "$B_ID" main "l1_t4_alias_case_$R" "/repos/$ORG/${B_REPO^^}/ci/traces"
+          sleep 5
+          V=none EXP=200 req mrt I:S1.traces-status-A GET "/ci/$ORG/repositories/$REPO_A/traces-status"
+          echo "  status A waiting=$(jq -r '.pending.waiting // "-"' "$Z/b" 2>/dev/null) processing=$(jq -r '.pending.processing // "-"' "$Z/b" 2>/dev/null) last_refused=$(jq -c '.last_refused.reasons // null' "$Z/b" 2>/dev/null | head -c 160)"
+          V=none EXP=403 req mrt N:S2.traces-status-B GET "/ci/$ORG/repositories/$B_REPO/traces-status"
+          V=none EXP=any req mrt I:S3.alias-status-B GET "/repos/$ORG/$B_REPO/ci/traces-status"
+      - name: verdict
+        if: always()
+        run: |
+          . "$RUNNER_TEMP/zz-lib.sh"
+          verdict
+      - name: wipe
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/zz" "$RUNNER_TEMP/zz-lib.sh" "$RUNNER_TEMP/zz_send.py"

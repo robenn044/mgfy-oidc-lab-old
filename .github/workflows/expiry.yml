@@ -1,0 +1,64 @@
+# H-A-EXP: does /v1/ci/oidc/exchange enforce exp on a GENUINE GitHub ID token, with what skew,
+# and on every served API version? Also: is the mrt_ CI token's own exp enforced?
+# Matched by policy `lab-main-only` (repo mgfy-oidc-lab-old, branch main, workflow_dispatch).
+# Run: Actions -> oidc-expiry -> Run workflow (branch main). Tokens are never printed.
+name: oidc-expiry
+on:
+  workflow_dispatch:
+    inputs:
+      ci_token_wait:
+        description: "Also wait past the mrt_ token's 1h exp (adds ~62 min)"
+        type: boolean
+        default: false
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  expiry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Get one ID token and print its timing claims
+        run: |
+          set -eu
+          T=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+               "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.mergify.com" | jq -r .value)
+          echo "::add-mask::$T"
+          echo "$T" > /tmp/idt
+          P=$(echo "$T" | cut -d. -f2 | tr '_-' '/+'); while [ $(( ${#P} % 4 )) -ne 0 ]; do P="$P="; done
+          echo "$P" | base64 -d | jq '{iat,nbf,exp,jti,sub,repository_id,repository_owner_id,ref,event_name,job_workflow_ref,repository_visibility}'
+          echo "$P" | base64 -d | jq -r 'keys|join(",")'
+          echo "$P" | base64 -d | jq -r .exp > /tmp/exp
+      - name: Exchange at offsets around exp on every served version
+        run: |
+          set -u
+          EXP=$(cat /tmp/exp); T=$(cat /tmp/idt)
+          ex() { # $1 label  $2 version-or-empty
+            H=(); [ -n "$2" ] && H=(-H "Mergify-Version: $2")
+            R=$(curl -sS -o /tmp/r -w '%{http_code}' -X POST https://api.mergify.com/v1/ci/oidc/exchange \
+                 -H 'content-type: application/json' "${H[@]}" --data "{\"id_token\":\"$T\"}")
+            C=$(jq -r '.error_code // (if .token then "TOKEN_ISSUED" else "?" end)' /tmp/r 2>/dev/null)
+            if [ "$C" = TOKEN_ISSUED ] && [ ! -f /tmp/mrt ]; then jq -r .token /tmp/r > /tmp/mrt; echo "::add-mask::$(cat /tmp/mrt)"; fi
+            echo "$(date -u +%s) now-exp=$(( $(date -u +%s) - EXP ))s ver=${2:-none} $1 -> $R $C"
+          }
+          waitto() { while [ "$(date -u +%s)" -lt $(( EXP + $1 )) ]; do sleep 1; done; }
+          ex t0 ""
+          waitto -15; ex "exp-15" ""
+          waitto 2;   for v in "" 2026-11-16 2026-11-20 2026-12-14; do ex "exp+2" "$v"; done
+          waitto 30;  ex "exp+30" ""
+          waitto 65;  ex "exp+65" ""
+          waitto 125; for v in "" 2026-11-16 2026-11-20 2026-12-14; do ex "exp+125" "$v"; done
+          waitto 305; ex "exp+305" ""
+      - name: mrt_ CI token lifetime (optional)
+        if: ${{ inputs.ci_token_wait }}
+        run: |
+          set -u
+          M=$(cat /tmp/mrt)
+          P=$(echo "${M#mrt_}" | cut -d. -f2 | tr '_-' '/+'); while [ $(( ${#P} % 4 )) -ne 0 ]; do P="$P="; done
+          MEXP=$(echo "$P" | base64 -d | jq -r .exp); echo "mrt exp=$MEXP"
+          call() { curl -sS -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $M" \
+                   "https://api.mergify.com/v1/ci/robenn044/repositories/mgfy-oidc-lab-old/quarantines"; }
+          echo "now-mexp=$(( $(date -u +%s) - MEXP )) -> $(call)"
+          while [ "$(date -u +%s)" -lt $(( MEXP - 20 )) ]; do sleep 30; done; echo "mexp-20 -> $(call)"
+          while [ "$(date -u +%s)" -lt $(( MEXP + 5 )) ]; do sleep 1; done;  echo "mexp+5 -> $(call)"
+          while [ "$(date -u +%s)" -lt $(( MEXP + 65 )) ]; do sleep 1; done; echo "mexp+65 -> $(call)"
